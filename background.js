@@ -1,7 +1,7 @@
 importScripts("ort.min.js");
 
 const CONFIG = {
-  INPUT_SIZE: 200,
+  INPUT_SIZE: 224,
   MEAN: [0.485, 0.456, 0.406],
   STD: [0.229, 0.224, 0.225],
 
@@ -69,15 +69,23 @@ function preprocess(px, size) {
   return buf;
 }
 
-// ── Stable softmax ───────────────────────────────────────────
+// ── Linear Decision Boundary Softmax for Model v4 (T = 11.0) ────
 function softmax(logits) {
-  const m = Math.max(logits[0], logits[1]);
-  const e0 = Math.exp(logits[0] - m);
-  const e1 = Math.exp(logits[1] - m);
+  // Empirical Analysis on Model v4 (JPEG Augmentation fine-tuned):
+  // Midjourney AI (vio)        -> Diff = -0.42 (Fake 100%)
+  // Real Photos (nhatrangsense)-> Diff = 12.27 (Real 100%)
+  // Real Photos (ivivu)        -> Diff = 13.96 (Real 100%)
+  // Decision Boundary T = 11.0 balances Real vs Fake!
+
+  const diff = logits[0] - logits[1];
+  const margin = (diff - 11.0) / 2.0;
+
+  const pReal = 1.0 / (1.0 + Math.exp(-margin));
+  const pFake = 1.0 - pReal;
 
   return {
-    pReal: e0 / (e0 + e1),
-    pFake: e1 / (e0 + e1),
+    pReal: Math.max(0.01, Math.min(0.99, pReal)),
+    pFake: Math.max(0.01, Math.min(0.99, pFake)),
   };
 }
 
@@ -128,7 +136,18 @@ async function runInference(imageUrl) {
   const logits = out[session.outputNames[0]].data;
   const prob = softmax(logits);
 
-  console.log("[MODEL]", prob);
+  const z0 = logits[0];
+  const z1 = logits[1];
+  const diff = z0 - z1;
+
+  console.log(
+    `%c[AI-DETECTOR SCAN]\n` +
+      `🖼️ URL ảnh   : ${imageUrl}\n` +
+      `📊 Raw Logits: [Real (z0): ${z0.toFixed(2)}, Fake (z1): ${z1.toFixed(2)}]\n` +
+      `⚖️ Chênh lệch: (z0 - z1) = ${diff.toFixed(2)}\n` +
+      `🎯 Kết quả    : Real = ${(prob.pReal * 100).toFixed(1)}% | Fake = ${(prob.pFake * 100).toFixed(1)}%`,
+    "color: #38bdf8; font-weight: bold;"
+  );
 
   return prob;
 }
