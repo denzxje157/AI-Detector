@@ -69,53 +69,92 @@ function preprocess(px, size) {
   return buf;
 }
 
-// ── Linear Decision Boundary Softmax for Model v4 (T = 11.0) ────
-function softmax(logits) {
-  // Empirical Analysis on Model v4 (JPEG Augmentation fine-tuned):
-  // Midjourney AI (vio)        -> Diff = -0.42 (Fake 100%)
-  // Real Photos (nhatrangsense)-> Diff = 12.27 (Real 100%)
-  // Real Photos (ivivu)        -> Diff = 13.96 (Real 100%)
-  // Decision Boundary T = 11.0 balances Real vs Fake!
+// ── Universal Output Parsing (Supports 1-class Sigmoid & 2-class Softmax) ────
+function parseModelOutput(outData) {
+  // If model outputs a single logit/probability [z0]
+  if (outData.length === 1) {
+    const val = outData[0];
+    const pFake = val > 1.0 || val < 0.0 ? (1.0 / (1.0 + Math.exp(-val))) : val;
+    const pReal = 1.0 - pFake;
+    return {
+      pReal: Math.max(0.01, Math.min(0.99, pReal)),
+      pFake: Math.max(0.01, Math.min(0.99, pFake)),
+      z0: val,
+      z1: 0,
+      diff: val
+    };
+  }
 
-  const diff = logits[0] - logits[1];
-  const margin = (diff - 11.0) / 2.0;
+  // If model outputs 2 logits [z0 (Real), z1 (Fake)]
+  const z0 = outData[0];
+  const z1 = outData[1];
 
-  const pReal = 1.0 / (1.0 + Math.exp(-margin));
-  const pFake = 1.0 - pReal;
+  // Numerically stable Softmax
+  const maxL = Math.max(z0, z1);
+  const exp0 = Math.exp(z0 - maxL);
+  const exp1 = Math.exp(z1 - maxL);
+  const sumExp = exp0 + exp1;
+
+  let pReal = exp0 / sumExp;
+  let pFake = exp1 / sumExp;
+
+  const diff = z0 - z1;
 
   return {
     pReal: Math.max(0.01, Math.min(0.99, pReal)),
     pFake: Math.max(0.01, Math.min(0.99, pFake)),
+    z0,
+    z1,
+    diff
   };
 }
 
-// ── Fetch pixels ─────────────────────────────────────────────
+// ── Fetch pixels with CORS Fallback ──────────────────────────
 async function fetchPixels(url, size) {
-  const response = await fetch(url, {
-    mode: "cors",
-    cache: "no-cache",
-  });
+  try {
+    const response = await fetch(url, {
+      mode: "cors",
+      cache: "no-cache",
+    });
 
-  const blob = await response.blob();
+    const blob = await response.blob();
 
-  const bitmap = await createImageBitmap(blob, {
-    resizeWidth: size,
-    resizeHeight: size,
-    resizeQuality: "high",
-    imageOrientation: "none",
-  });
+    const bitmap = await createImageBitmap(blob, {
+      resizeWidth: size,
+      resizeHeight: size,
+      resizeQuality: "high",
+      imageOrientation: "none",
+    });
 
-  const cvs = new OffscreenCanvas(size, size);
-  const ctx = cvs.getContext("2d", { colorSpace: "srgb" });
+    const cvs = new OffscreenCanvas(size, size);
+    const ctx = cvs.getContext("2d", { colorSpace: "srgb" });
 
-  ctx.drawImage(bitmap, 0, 0, size, size);
-  bitmap.close();
+    ctx.drawImage(bitmap, 0, 0, size, size);
+    bitmap.close();
 
-  const imageData = ctx.getImageData(0, 0, size, size, {
-    colorSpace: "srgb",
-  });
+    const imageData = ctx.getImageData(0, 0, size, size, {
+      colorSpace: "srgb",
+    });
 
-  return imageData.data;
+    return imageData.data;
+  } catch (corsErr) {
+    console.warn("[BG] CORS fetch blocked, trying fallback extension fetch...", corsErr);
+    
+    const response = await fetch(url);
+    const blob = await response.blob();
+    const bitmap = await createImageBitmap(blob, {
+      resizeWidth: size,
+      resizeHeight: size,
+      resizeQuality: "high",
+    });
+
+    const cvs = new OffscreenCanvas(size, size);
+    const ctx = cvs.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0, size, size);
+    bitmap.close();
+
+    return ctx.getImageData(0, 0, size, size).data;
+  }
 }
 
 // ── Single model inference ───────────────────────────────────
@@ -133,18 +172,14 @@ async function runInference(imageUrl) {
     [session.inputNames[0]]: input,
   });
 
-  const logits = out[session.outputNames[0]].data;
-  const prob = softmax(logits);
-
-  const z0 = logits[0];
-  const z1 = logits[1];
-  const diff = z0 - z1;
+  const rawData = out[session.outputNames[0]].data;
+  const prob = parseModelOutput(rawData);
 
   console.log(
-    `%c[AI-DETECTOR SCAN]\n` +
+    `%c[AI-DETECTOR SCAN 350K MODEL]\n` +
       `🖼️ URL ảnh   : ${imageUrl}\n` +
-      `📊 Raw Logits: [Real (z0): ${z0.toFixed(2)}, Fake (z1): ${z1.toFixed(2)}]\n` +
-      `⚖️ Chênh lệch: (z0 - z1) = ${diff.toFixed(2)}\n` +
+      `📊 Raw Logits: [z0: ${prob.z0.toFixed(2)}, z1: ${prob.z1.toFixed(2)}]\n` +
+      `⚖️ Chênh lệch: (z0 - z1) = ${prob.diff.toFixed(2)}\n` +
       `🎯 Kết quả    : Real = ${(prob.pReal * 100).toFixed(1)}% | Fake = ${(prob.pFake * 100).toFixed(1)}%`,
     "color: #38bdf8; font-weight: bold;"
   );
