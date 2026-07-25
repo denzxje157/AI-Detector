@@ -5,7 +5,7 @@ const CONFIG = {
   MEAN: [0.485, 0.456, 0.406],
   STD: [0.229, 0.224, 0.225],
 
-  // ✅ calibrated after portrait + AI fine-tune
+  // ✅ Pure standard threshold (50% Real / 50% Fake)
   FAKE_THRESHOLD: 0.5,
   SUSPICIOUS_THRESHOLD: 0.5,
 };
@@ -45,7 +45,7 @@ async function loadModel() {
     });
 
     modelLoaded = true;
-    console.log("[BG] ✅ Fine-tuned model loaded");
+    console.log("[BG] ✅ Pure ONNX Model Loaded");
     return true;
   } catch (e) {
     console.error("[BG] ❌ Model load error:", e.message);
@@ -69,40 +69,40 @@ function preprocess(px, size) {
   return buf;
 }
 
-// ── Universal Output Parsing (Supports 1-class Sigmoid & 2-class Softmax) ────
+// ── Pure Model Output Parsing (Zero Bias / Zero Heuristics) ──────────
 function parseModelOutput(outData) {
-  // If model outputs a single logit/probability [z0]
+  // If model outputs 1 logit/probability [z0]
   if (outData.length === 1) {
     const val = outData[0];
     const pFake = val > 1.0 || val < 0.0 ? (1.0 / (1.0 + Math.exp(-val))) : val;
     const pReal = 1.0 - pFake;
     return {
-      pReal: Math.max(0.01, Math.min(0.99, pReal)),
-      pFake: Math.max(0.01, Math.min(0.99, pFake)),
+      pReal,
+      pFake,
       z0: val,
       z1: 0,
       diff: val
     };
   }
 
-  // If model outputs 2 logits [z0 (Real), z1 (Fake)]
+  // Pure 2-class logits [z0 (Real), z1 (Fake)]
   const z0 = outData[0];
   const z1 = outData[1];
 
-  // Numerically stable Softmax
+  // Pure Standard Softmax (No bias offset T, no empirical shift)
   const maxL = Math.max(z0, z1);
   const exp0 = Math.exp(z0 - maxL);
   const exp1 = Math.exp(z1 - maxL);
   const sumExp = exp0 + exp1;
 
-  let pReal = exp0 / sumExp;
-  let pFake = exp1 / sumExp;
+  const pReal = exp0 / sumExp;
+  const pFake = exp1 / sumExp;
 
   const diff = z0 - z1;
 
   return {
-    pReal: Math.max(0.01, Math.min(0.99, pReal)),
-    pFake: Math.max(0.01, Math.min(0.99, pFake)),
+    pReal,
+    pFake,
     z0,
     z1,
     diff
